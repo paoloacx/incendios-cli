@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Paolo AC
+# Distribuido bajo MIT. El texto completo va en LICENSE.
+
+"""incendios — consulta las áreas quemadas de EFFIS desde el terminal.
+
+    incendios ultimos [--dias N]
+    incendios buscar --desde FECHA [--hasta FECHA]
+    incendios resumen --desde FECHA [--hasta FECHA]
+
+Todas aceptan --json o --csv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import io
+import json
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+API = "https://maps.effis.emergency.copernicus.eu/effis"
+CAPA = "ms:modis.ba.poly"
+UA = "incendios-cli/1.0 (consulta el WFS de EFFIS)"
+ATRIBUTOS = "FIREDATE,COUNTRY,PROVINCE,COMMUNE,AREA_HA,CLASS,id"
+POR_PAGINA = 500
+MAXIMO_POR_DEFECTO = 5000
+
+COLUMNAS = ["fecha", "pais", "provincia", "municipio", "hectareas", "clase", "id"]
+COLUMNAS_RESUMEN = ["provincia", "pais", "incendios", "hectareas", "mayor"]
+
+# los polígonos pueden ocupar más de los 128 KB que admite csv por defecto
+csv.field_size_limit(10 ** 8)
+
+
+class ErrorEFFIS(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# utilidades
+# --------------------------------------------------------------------------
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def limpio(texto):
+    return " ".join((texto or "").split())
+
+
+def sin_acentos(texto):
+    desc = unicodedata.normalize("NFKD", str(texto))
+    return "".join(c for c in desc if not unicodedata.combining(c)).casefold().strip()
+
+
+def fecha_de(texto, nombre, por_defecto=None):
+    texto = (texto or "").strip()
+    if not texto:
+        if por_defecto is not None:
+            return por_defecto
+        raise ErrorEFFIS("falta {}".format(nombre))
+    for formato in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            return dt.datetime.strptime(texto, formato).date()
+        except ValueError:
+            continue
+    raise ErrorEFFIS("{} debe ser una fecha del tipo 2026-11-27 o 20261127".format(nombre))
+
+
+def numero(texto):
+    try:
+        return float(str(texto).replace(",", "."))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# --------------------------------------------------------------------------
+# consultas
+# --------------------------------------------------------------------------
+
+
+def filtro_fes(pais=None, desde=None, hasta=None):
+    """Construye el filtro OGC (FES 2.0) que entiende el WFS de EFFIS."""
+    condiciones = []
+    if pais:
+        condiciones.append(
+            "<fes:PropertyIsEqualTo><fes:ValueReference>COUNTRY</fes:ValueReference>"
+            "<fes:Literal>{}</fes:Literal></fes:PropertyIsEqualTo>".format(pais)
+        )
+    if desde:
+        condiciones.append(
+            "<fes:PropertyIsGreaterThanOrEqualTo><fes:ValueReference>FIREDATE"
+            "</fes:ValueReference><fes:Literal>{}</fes:Literal>"
+            "</fes:PropertyIsGreaterThanOrEqualTo>".format(desde.isoformat())
+        )
+    if hasta:
+        # hasta es inclusivo: se pide estrictamente menor que el día siguiente
+        limite = hasta + dt.timedelta(days=1)
+        condiciones.append(
+            "<fes:PropertyIsLessThan><fes:ValueReference>FIREDATE</fes:ValueReference>"
+            "<fes:Literal>{}</fes:Literal></fes:PropertyIsLessThan>".format(limite.isoformat())
+        )
+    if not condiciones:
+        return ""
+    cuerpo = "".join(condiciones)
+    if len(condiciones) > 1:
+        cuerpo = "<fes:And>{}</fes:And>".format(cuerpo)
+    return "<fes:Filter xmlns:fes='http://www.opengis.net/fes/2.0'>{}</fes:Filter>".format(cuerpo)
+
+
+def pagina(filtro, inicio, veces=3):
+    """Una página de resultados. Devuelve la lista de filas del CSV."""
+    parametros = [
+        ("service", "WFS"),
+        ("version", "2.0.0"),
+        ("request", "GetFeature"),
+        ("typeNames", CAPA),
+        ("outputFormat", "text/csv"),
+        ("propertyName", ATRIBUTOS),
+        ("sortBy", "FIREDATE DESC"),
+        ("count", str(POR_PAGINA)),
+        ("startIndex", str(inicio)),
+    ]
+    if filtro:
+        parametros.append(("filter", filtro))
+    url = API + "?" + urllib.parse.urlencode(parametros)
+
+    ultimo = None
+    for intento in range(veces):
+        try:
+            pedido = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(pedido, timeout=120) as respuesta:
+                cuerpo = respuesta.read()
+            if not cuerpo:
+                return []
+            if not cuerpo.startswith(b"PK"):
+                texto = cuerpo.decode("utf-8", "replace")
+                if "<ows:Exception" in texto or "ExceptionReport" in texto:
+                    raise ErrorEFFIS(
+                        "EFFIS rechazó la consulta: {}".format(
+                            limpio(texto)[:160]
+                        )
+                    )
+                raise ErrorEFFIS(
+                    "EFFIS devolvió algo que no es un ZIP: {}".format(limpio(texto)[:120])
+                )
+            with zipfile.ZipFile(io.BytesIO(cuerpo)) as z:
+                nombre = z.namelist()[0]
+                texto = z.read(nombre).decode("utf-8", "replace")
+            lector = csv.DictReader(io.StringIO(texto))
+            return [
+                fila
+                for fila in lector
+                if (fila.get("FIREDATE") or "").strip()
+            ]
+        except ErrorEFFIS:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError, zipfile.BadZipFile) as exc:
+            ultimo = ErrorEFFIS("no se pudo consultar EFFIS: {}".format(exc))
+            time.sleep(1 + intento)
+    raise ultimo or ErrorEFFIS("consulta fallida")
+
+
+def recorrer(filtro, maximo):
+    """Recorre las páginas del WFS hasta `maximo` filas o hasta que no haya más."""
+    filas = []
+    inicio = 0
+    while len(filas) < maximo:
+        tanda = pagina(filtro, inicio)
+        if not tanda:
+            break
+        filas.extend(tanda)
+        if len(tanda) < POR_PAGINA:
+            break
+        inicio += POR_PAGINA
+    return filas[:maximo] if maximo else filas
+
+
+def fila(fila_csv):
+    return {
+        "fecha": limpio(fila_csv.get("FIREDATE"))[:10],
+        "pais": limpio(fila_csv.get("COUNTRY")),
+        "provincia": limpio(fila_csv.get("PROVINCE")),
+        "municipio": limpio(fila_csv.get("COMMUNE")),
+        "hectareas": numero(fila_csv.get("AREA_HA")),
+        "clase": limpio(fila_csv.get("CLASS")),
+        "id": limpio(fila_csv.get("id")),
+    }
+
+
+def filtrar(filas, provincia=None, minimo=None):
+    if provincia:
+        patron = sin_acentos(provincia)
+        filas = [f for f in filas if patron in sin_acentos(f["provincia"])]
+    if minimo:
+        filas = [f for f in filas if f["hectareas"] >= minimo]
+    return filas
+
+
+# --------------------------------------------------------------------------
+# salida
+# --------------------------------------------------------------------------
+
+
+def fmt_ha(valor):
+    if valor is None:
+        return "—"
+    texto = "{:,.1f}".format(valor).replace(",", "@").replace(".", ",").replace("@", ".")
+    return texto
+
+
+def recortar(texto, ancho):
+    texto = limpio(texto)
+    return texto if len(texto) <= ancho else texto[: ancho - 1] + "…"
+
+
+def tabla(cabecera, filas, derecha=()):
+    maximos = [max(len(str(f[i])) for f in [cabecera] + filas) for i in range(len(cabecera))]
+    salida = []
+    for f in [cabecera] + filas:
+        celdas = [
+            str(c).rjust(maximos[i]) if i in derecha else str(c).ljust(maximos[i])
+            for i, c in enumerate(f)
+        ]
+        salida.append("  ".join(celdas).rstrip())
+    return salida
+
+
+def salida(filas, campos, modo, cabecera, derecha=(), decimales=()):
+    if modo == "json":
+        print(json.dumps([{c: f.get(c) for c in campos} for f in filas], ensure_ascii=False, indent=2))
+        return
+    if modo == "csv":
+        escritor = csv.writer(sys.stdout, lineterminator="\n")
+        escritor.writerow(campos)
+        for f in filas:
+            escritor.writerow(["" if f.get(c) is None else f.get(c) for c in campos])
+        return
+    def celda(clave, valor):
+        if valor is None:
+            return ""
+        if clave in decimales:
+            return fmt_ha(valor)
+        return valor
+
+    print(
+        "\n".join(
+            tabla(
+                cabecera,
+                [[celda(c, f.get(c)) for c in campos] for f in filas],
+                derecha,
+            )
+        )
+    )
+
+
+def modo_de(args):
+    return "json" if args.json else "csv" if args.csv else "texto"
+
+
+def limitar(filas, limite):
+    if not limite or limite <= 0:
+        return filas
+    return filas[:limite]
+
+
+def aviso(mensaje):
+    # los avisos van a stderr para no ensuciar --json ni --csv
+    log(mensaje)
+
+
+def pais_valido(texto):
+    texto = limpio(texto).upper()
+    if texto in ("ESPANA", "ESPAÑA", "SPAIN"):
+        return "ES"
+    if len(texto) != 2 or not texto.isalpha():
+        raise ErrorEFFIS(
+            "--pais espera el código de dos letras (ES, PT, FR…), no {!r}".format(texto)
+        )
+    return texto
+
+
+# --------------------------------------------------------------------------
+# comandos
+# --------------------------------------------------------------------------
+
+
+def cmd_ultimos(args):
+    modo = modo_de(args)
+    pais = pais_valido(args.pais) if args.pais else "ES"
+    if args.dias <= 0:
+        raise ErrorEFFIS("--dias debe ser mayor que cero")
+    desde = dt.date.today() - dt.timedelta(days=args.dias)
+    filtro = filtro_fes(pais=pais, desde=desde)
+    limite = args.limite if args.limite and args.limite > 0 else 0
+    filas = recorrer(filtro, MAXIMO_POR_DEFECTO)
+    filas = filtrar([fila(f) for f in filas], args.provincia, args.min_ha)
+    filas.sort(key=lambda f: (f["fecha"], f["hectareas"]), reverse=True)
+    if not filas:
+        log("ningún incendio de {} desde el {}".format(pais, desde.isoformat()))
+        return 1
+    aviso(
+        "{} {} de {} desde el {} ({} ha en total)".format(
+            len(filas),
+            "incendio" if len(filas) == 1 else "incendios",
+            pais,
+            desde.isoformat(),
+            fmt_ha(sum(f["hectareas"] for f in filas)),
+        ),
+    )
+    mostradas = limitar(filas, limite)
+    salida(
+        mostradas,
+        COLUMNAS,
+        modo,
+        ["fecha", "país", "provincia", "municipio", "hectáreas", "clase", "id"],
+        derecha=(0, 4),
+        decimales=("hectareas",),
+    )
+    return 0
+
+
+def cmd_buscar(args):
+    modo = modo_de(args)
+    pais = pais_valido(args.pais) if args.pais else "ES"
+    desde = fecha_de(args.desde, "--desde") if args.desde else None
+    hasta = fecha_de(args.hasta, "--hasta", dt.date.today())
+    if desde is None:
+        raise ErrorEFFIS("hace falta --desde (o usa 'incendios ultimos')")
+    if desde > hasta:
+        raise ErrorEFFIS("--desde es posterior a --hasta")
+    filtro = filtro_fes(pais=pais, desde=desde, hasta=hasta)
+    limite = args.limite if args.limite and args.limite > 0 else 0
+    crudas = recorrer(filtro, args.max)
+    filas = filtrar([fila(f) for f in crudas], args.provincia, args.min_ha)
+    filas.sort(key=lambda f: (f["fecha"], f["hectareas"]), reverse=True)
+    if not filas:
+        log(
+            "ningún incendio de {} entre el {} y el {}".format(
+                pais, desde.isoformat(), hasta.isoformat()
+            )
+        )
+        return 1
+    aviso(
+        "{} {} de {} entre el {} y el {} ({} ha en total)".format(
+            len(filas),
+            "incendio" if len(filas) == 1 else "incendios",
+            pais,
+            desde.isoformat(),
+            hasta.isoformat(),
+            fmt_ha(sum(f["hectareas"] for f in filas)),
+        ),
+    )
+    if len(crudas) >= args.max:
+        aviso("se han mirado {} registros; sube --max para recorrer más".format(len(crudas)))
+    mostradas = limitar(filas, limite)
+    if 0 < len(mostradas) < len(filas):
+        aviso("mostrando {} de {} incendios".format(len(mostradas), len(filas)))
+    salida(
+        mostradas,
+        COLUMNAS,
+        modo,
+        ["fecha", "país", "provincia", "municipio", "hectáreas", "clase", "id"],
+        derecha=(0, 4),
+        decimales=("hectareas",),
+    )
+    return 0
+
+
+def cmd_resumen(args):
+    modo = modo_de(args)
+    pais = pais_valido(args.pais) if args.pais else "ES"
+    desde = fecha_de(args.desde, "--desde")
+    hasta = fecha_de(args.hasta, "--hasta", dt.date.today())
+    if desde > hasta:
+        raise ErrorEFFIS("--desde es posterior a --hasta")
+    filtro = filtro_fes(pais=pais, desde=desde, hasta=hasta)
+    crudas = recorrer(filtro, args.max)
+    filas = filtrar([fila(f) for f in crudas], args.provincia, args.min_ha)
+    if not filas:
+        log(
+            "ningún incendio de {} entre el {} y el {}".format(
+                pais, desde.isoformat(), hasta.isoformat()
+            )
+        )
+        return 1
+
+    resumen = {}
+    for f in filas:
+        clave = (f["provincia"] or "sin provincia", f["pais"])
+        datos = resumen.setdefault(clave, {"incendios": 0, "hectareas": 0.0, "mayor": 0.0})
+        datos["incendios"] += 1
+        datos["hectareas"] += f["hectareas"]
+        datos["mayor"] = max(datos["mayor"], f["hectareas"])
+
+    tabla_resumen = [
+        {
+            "provincia": provincia,
+            "pais": pais_fila,
+            "incendios": datos["incendios"],
+            "hectareas": round(datos["hectareas"], 1),
+            "mayor": round(datos["mayor"], 1),
+        }
+        for (provincia, pais_fila), datos in resumen.items()
+    ]
+    tabla_resumen.sort(key=lambda f: f["hectareas"], reverse=True)
+    total_ha = sum(f["hectareas"] for f in resumen.values())
+    aviso(
+        "{} {} de {} entre el {} y el {}: {} {}, {} ha".format(
+            len(filas),
+            "incendio" if len(filas) == 1 else "incendios",
+            pais,
+            desde.isoformat(),
+            hasta.isoformat(),
+            len(tabla_resumen),
+            "provincia" if len(tabla_resumen) == 1 else "provincias",
+            fmt_ha(total_ha),
+        ),
+    )
+    if len(crudas) >= args.max:
+        aviso("se han mirado {} registros; sube --max para el total real".format(len(crudas)))
+    salida(
+        limitar(tabla_resumen, args.limite),
+        COLUMNAS_RESUMEN,
+        modo,
+        ["provincia", "país", "incendios", "hectáreas", "mayor"],
+        derecha=(2, 3, 4),
+        decimales=("hectareas", "mayor"),
+    )
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="incendios",
+        description="Consulta las áreas quemadas de EFFIS (Unión Europea) desde el terminal.",
+    )
+    sub = parser.add_subparsers(dest="comando", required=True)
+
+    def comun(p):
+        p.add_argument("--pais", metavar="CC", default="ES",
+                       help="código de país de dos letras (por defecto ES)")
+        p.add_argument("--provincia", metavar="TEXTO", help="filtra por provincia")
+        p.add_argument("--min-ha", type=float, dest="min_ha", metavar="HA",
+                       help="solo incendios de al menos esas hectáreas")
+        p.add_argument("--limite", type=int, default=None,
+                       help="número máximo de filas (0 o sin valor: todas)")
+        grupo = p.add_mutually_exclusive_group()
+        grupo.add_argument("--json", action="store_true", help="salida JSON")
+        grupo.add_argument("--csv", action="store_true", help="salida CSV")
+
+    p = sub.add_parser("ultimos", help="incendios de los últimos días")
+    p.add_argument("--dias", type=int, default=7, help="días hacia atrás (por defecto 7)")
+    comun(p)
+    p.set_defaults(func=cmd_ultimos, max=MAXIMO_POR_DEFECTO)
+
+    p = sub.add_parser("buscar", help="incendios de un periodo")
+    p.add_argument("--desde", metavar="FECHA", help="primer día (2026-01-01)")
+    p.add_argument("--hasta", metavar="FECHA", help="último día (por defecto hoy)")
+    p.add_argument("--max", type=int, default=MAXIMO_POR_DEFECTO,
+                   help="registros que se recorren como mucho ({} por defecto)".format(
+                       MAXIMO_POR_DEFECTO))
+    comun(p)
+    p.set_defaults(func=cmd_buscar)
+
+    p = sub.add_parser("resumen", help="hectáreas por provincia en un periodo")
+    p.add_argument("--desde", metavar="FECHA", help="primer día (2026-01-01)")
+    p.add_argument("--hasta", metavar="FECHA", help="último día (por defecto hoy)")
+    p.add_argument("--max", type=int, default=MAXIMO_POR_DEFECTO,
+                   help="registros que se recorren como mucho ({} por defecto)".format(
+                       MAXIMO_POR_DEFECTO))
+    comun(p)
+    p.set_defaults(func=cmd_resumen)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ErrorEFFIS as exc:
+        log("error: {}".format(exc))
+        return 2
+    except OSError as exc:
+        log("error de red: {}".format(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
